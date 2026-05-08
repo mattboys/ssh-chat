@@ -6,41 +6,38 @@
 - **Thread list** shows hosts, nicknames, connection state, and last activity—like a messaging app’s inbox.
 - **Inside a thread**, the UI feels like a secure messenger: scrollable transcript, composer at the bottom, rich affordances on long-press, and optional metadata (latency, cipher, jump host).
 
-This document picks **two primary open building blocks** (SSH + chat UI), explains how terminal semantics map to messages, and lists **simpler alternatives** where a full chat SDK or native SSH stack would be heavier than the product needs.
+This document locks **v1 building blocks** (SSHJ + Jetpack Compose + Room), explains how terminal semantics map to messages, and adds a **GitHub Actions** CI shape that stays free and fast on hosted runners. Heavier options (native SSH, full chat SDK backends, emulator gates) are explicitly **out of v1** unless requirements change.
 
 ---
 
-## Recommended stacks (primary choices)
+## Recommended stacks (v1 — locked)
 
-### 1) SSH & terminal I/O — **SSHJ** (`hierynomus/sshj`)
+v1 optimizes for **velocity**, **Play-friendly review surface**, and **CI that needs only JDK + Android SDK + Gradle** (no NDK for SSH, no chat-backend secrets in pipelines).
+
+### 1) SSH & terminal I/O — **SSHJ** (`hierynomus/sshj`) — v1 default
 
 - **Why**: Mature Apache-2.0 Java/Kotlin-friendly library with shell channels, PTY-style sessions, SCP/SFTP, port forwarding, and **Android-oriented configuration** (`AndroidConfig` in upstream docs). Ships on Maven Central; integrates cleanly with **Kotlin coroutines** via `Dispatchers.IO` and streaming readers.
 - **How you use it**: Open a session per thread; attach stdin/stdout/stderr (and merge stderr into transcript or style it differently). Run reader loops on a background dispatcher; expose chunks to the UI as a cold/hot **Flow** or channel.
 - **Operational note**: Stay on a **current release** and track security advisories (e.g. protocol-level fixes like Terrapin-class issues are handled in maintained SSH stacks—pin versions deliberately).
+- **CI note**: Pure JVM/Kotlin dependency—no JNI/NDK toolchain required for the transport layer.
 
-**Robust alternatives** (pick if SSHJ constraints bite):
+**Deferred alternatives** (revisit only if SSHJ constraints bite; each increases build and release complexity):
 
 | Alternative | Tradeoff |
 |-------------|----------|
 | **Apache MINA SSHD** (as client) | Very capable; heavier API surface; strong for advanced SSH features and testing doubles. |
-| **libssh2 / OpenSSH via JNI** (Termux / ConnectBot-style) | Maximum parity with desktop OpenSSH behavior and algorithms; **more native build complexity** and NDK maintenance. |
-| **Process + local binary** (only if you already ship a trusted static OpenSSH) | Powerful but packaging, updates, and policy review on Play are harder than a library dependency. |
+| **libssh2 / OpenSSH via JNI** (Termux / ConnectBot-style) | Strong algorithm parity; **NDK**, ABI splits, and longer CI—**not v1**. |
+| **Process + local binary** (static OpenSSH) | Powerful; packaging, updates, and Play policy review are harder than a library dependency. |
 
-For **most teams**, SSHJ + strict host-key policy + encrypted credential storage is the best balance of **security review surface** and **velocity**.
+**v1 stance**: SSHJ + strict host-key policy + encrypted credential storage (Keystore / encrypted storage).
 
-### 2) Chat interface — **Stream Chat SDK for Android (Jetpack Compose)** (`GetStream/stream-chat-android`)
+### 2) Chat-style UI — **Jetpack Compose + Material 3 + Room** — v1 default
 
-- **Why**: Open-source (Apache-2.0) UI kit with **channels, threads, reactions, typing indicators, lists, and composer patterns** already designed for mobile. The **Compose** module matches a “modern chat” brief and reduces time spent on scroll position, reordering, placeholders, and accessibility.
-- **Caveat**: The SDK is built around Stream’s **client and channel model**. For a purely local SSH app you have two integration patterns:
-  1. **Hybrid**: Use Stream’s **Compose components as patterns** (copy architectural ideas) but back your transcript with **local Room/SQLite + Compose**—lowest coupling, no chat backend.
-  2. **Full SDK**: Connect to Stream (self-hosted or cloud) only for **UI/state sync** if you later add collaboration, shared snippets, or multi-device history—**not required** for v1.
+- **What you build**: **Material 3** transcript and thread list; a small in-house **transcript model** (`LazyColumn` + `stickyHeaders` for system events, swipe actions, haptics). **Room** is the single source of truth for lines and thread metadata; UI observes via **Flow**.
+- **Why v1**: SSH transcripts are **append-heavy**, not arbitrary CRUD chat—local persistence and Compose cover the product without a messaging backend. Builds stay **offline-reproducible** in CI.
+- **Accompanist** (permissions, system UI) only where needed.
 
-**Simpler alternative (often better for v1)**:
-
-- **Jetpack Compose + Material 3** + a small in-house **transcript model** (`LazyColumn` + `stickyHeaders` for “system events”, swipe actions, haptics). Add **Accompanist** (permissions, system UI) only where needed.
-- **Why**: SSH transcripts are **append-heavy**, **not** typical CRUD chat with arbitrary edits—many chat SDK features are unused unless you lean into reactions, pins, and search metadata.
-
-**Summary**: **Stream Compose = fastest path to a polished chat chrome**; **plain Compose + Room = leanest long-term ownership** if you never need a real-time messaging backend.
+**Stream Chat SDK for Android** (`GetStream/stream-chat-android`): treat as **optional design reference** (lists, composer chrome, accessibility patterns)—**not a v1 Gradle dependency**. If you later add collaboration, multi-device sync, or shared snippets, you can evaluate **Stream self-hosted/cloud** or another backend; that path introduces **API keys, network-dependent tests, and heavier CI**—defer until there is a concrete feature need.
 
 ---
 
@@ -53,7 +50,7 @@ Treat each logical unit in the UI as a **message** with a **role** and **renderi
 | User command line | **Outbound message** | One bubble per submitted line (or per “send” action); optional “draft” state in composer before send. |
 | Remote stdout | **Inbound message stream** | Batch output into bubbles by **idle timeout** (e.g. 50–120 ms), **newline boundaries**, or **prompt heuristics** (shell-specific, best-effort). |
 | Remote stderr | **Inbound “system” or tinted inbound** | Same model as stdout but different bubble color/icon; or merge with stderr tag inside one bubble. |
-| Escape sequences / cursor moves | **Not chat bubbles** | Run a **terminal emulator core** (see below) off-screen or in a hidden surface; **snapshot to chat** when the visual line stabilizes, or offer a **“raw terminal” toggle** for full-screen ANSI fidelity. |
+| Escape sequences / cursor moves | **Not chat bubbles** | Run a **terminal emulator core** (after chat-mode MVP; see **Phasing** below) off-screen or in a hidden surface; **snapshot to chat** when the visual line stabilizes, or offer a **“raw terminal” toggle** for full-screen ANSI fidelity. |
 | Window title / OSC | **Thread subtitle updates** | e.g. show `user@host:path` in the top app bar. |
 | Connection events | **System messages** | “Connected”, “Host key verified”, “Reconnecting…”, “Disconnected (reason)”. |
 | SFTP / file pick | **Attachment flow** | Map to “attachment” UX: queued transfer messages with progress—without pretending SSH is MMS. |
@@ -63,7 +60,7 @@ Treat each logical unit in the UI as a **message** with a **role** and **renderi
 1. **Chat mode** (default): semantic chunks, readable history, reactions map to **actions** (below).
 2. **Terminal mode** (toggle): full **terminal emulator** view for `vim`, `htop`, TUIs—backed by the same session.
 
-For the emulator layer, prefer a **maintained open-source core** (e.g. **Termux’s terminal emulator** concepts, or another Apache/MIT emulator) rather than reinventing ANSI parsing.
+**Phasing (product + CI)**: Ship **chat mode and transcript persistence** in v1 first. **Terminal mode** lands **after** the transcript MVP so early CI stays **Gradle-only**; a maintained emulator core (e.g. Termux-style concepts, or another Apache/MIT core) may pull in **native code**—when that lands, add **NDK setup** and optional **split CI jobs** (see GitHub Actions below). Prefer a **maintained open-source core** rather than reinventing ANSI parsing.
 
 ---
 
@@ -151,13 +148,45 @@ flowchart TB
 
 ## Implementation phases (technical, not calendar)
 
-1. **SSH shell proof-of-concept**: connect, PTY, echo, resize, host key pinning, disconnect/reconnect.  
-2. **Transcript MVP**: outbound line bubbles + inbound coalesced bubbles + system messages.  
-3. **Terminal mode toggle** (TUI fidelity).  
-4. **Thread list + persistence** (hosts, identities, last used).  
+Order aligns **user value** and **CI**: early phases run on **lint + unit tests + `assembleDebug`** only; **instrumentation / emulator** and **NDK-heavy** checks attach when the corresponding code exists.
+
+1. **SSH shell proof-of-concept**: connect, PTY, echo, resize, host key pinning, disconnect/reconnect (SSHJ).  
+2. **Transcript MVP**: outbound line bubbles + inbound coalesced bubbles + system messages (Compose + Room).  
+3. **Thread list + persistence**: hosts, identities, last used; threads map 1:1 to sessions.  
+4. **Terminal mode toggle** (TUI fidelity; emulator core—expect **NDK** and optional **emulator CI job**).  
 5. **Suggestions strip + history**.  
 6. **Macros / reactions-as-metadata**.  
-7. **Hardening**: certificate rotation, audit logging option, fuzzed ANSI parser upgrades.
+7. **Hardening**: certificate rotation, audit logging option, fuzzed ANSI parser upgrades; add **static analysis jobs** (e.g. Detekt) when adopted.
+
+---
+
+## GitHub Actions CI (free hosted pipeline)
+
+Use **GitHub-hosted `ubuntu-latest`** runners. For **public** repositories, standard Linux minutes are effectively unlimited for typical Gradle jobs. For **private** repositories, free tier minutes are limited—keep the **default PR pipeline lean** and run **Android Emulator** or **multi-ABI NDK** jobs **sparingly** (e.g. nightly or pre-merge label), not on every push.
+
+### Default workflow (v1 — always on PR / main)
+
+Add something like `.github/workflows/android-ci.yml` that:
+
+1. **Checkout** — `actions/checkout@v4`.
+2. **JDK** — `actions/setup-java@v4` with **Temurin 17** (or the project’s chosen LTS), `cache: gradle` where applicable.
+3. **Android SDK** — use a maintained action (e.g. `android-actions/setup-android@v3`) or install command-line tools and accept licenses via `sdkmanager` so **`compileSdk` / build-tools** match the repo.
+4. **Gradle** — `gradle/actions/setup-gradle@v4` (or current equivalent) for **dependency and wrapper caching**.
+5. **Verify** — run `./gradlew lint test assembleDebug` (adjust modules/flavors if the project splits them).
+
+No **Stream API keys** or chat backend are required for this pipeline under the v1 stack above.
+
+### When to add jobs (later)
+
+| Trigger | Job idea |
+|---------|----------|
+| After **terminal mode / native emulator** | **NDK** + possibly **ABI-specific** `assemble` matrix; cache NDK and `.cxx`. |
+| **UI / instrumentation** tests | **Emulator** job (e.g. `reactivecircus/android-emulator-runner` or Google’s emulator action)—**optional** or **scheduled** on private repos to save minutes. |
+| **Hardening phase** | Separate workflow or job for **Detekt**, **dependency submission** / supply chain, or **lint variants** without blocking the fast path. |
+
+### Secrets
+
+Store **signing keys** and **Play upload** credentials outside the default PR workflow; use **GitHub Environments** with protection rules and **encrypted secrets** only on **release** or **manual** workflows—not on every fork PR unless you accept the risk model.
 
 ---
 
@@ -168,4 +197,4 @@ flowchart TB
 - Completion and macros measurably reduce typing on mobile.  
 - Reactions and emoji either **do nothing to the wire** or map to **explicit, user-defined macros**—never surprise executes.
 
-This plan intentionally separates **transport** (SSHJ or native alternative) from **presentation** (Stream Compose or plain Compose) so either side can be swapped without rewriting the other.
+**v1** locks **SSHJ** for transport and **Compose + Room** for presentation so the app and **default GitHub Actions pipeline** stay simple; **native SSH**, **Stream-backed sync**, and **terminal-native** layers remain **swap-in decisions** after v1 ships, without blocking initial CI or product scope.
